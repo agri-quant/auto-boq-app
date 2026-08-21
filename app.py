@@ -1,149 +1,167 @@
 import streamlit as st
 import pandas as pd
-import json
 import io
 import math
 import tempfile
-import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 import google.generativeai as genai
+from PIL import Image
 
-# Try importing ezdxf for CAD parsing
 try:
     import ezdxf
     HAS_EZDXF = True
 except ImportError:
     HAS_EZDXF = False
 
-st.set_page_config(
-    page_title="Auto-BOQ Engine Pro",
-    page_icon="🏗️",
-    layout="wide"
-)
+st.set_page_config(page_title="Universal Architectural BOQ Engine", page_icon="🏗️", layout="wide")
 
-st.title("🏗️ Auto-BOQ Generator & CAD Extraction Pro")
-st.caption("AI & Spatial Quantity Surveying Engine (BESMM4 Aligned)")
+st.title("🏗️ Architectural BOQ Take-Off Engine")
+st.caption("Generate complete unpriced Bill of Quantities (Substructure to Finishes) from PDF or DXF Floor Plans")
 
-# Sidebar Settings
-st.sidebar.header("⚙️ Configuration")
-api_key = st.sidebar.text_input("Gemini API Key", type="password")
-contingency_rate = st.sidebar.slider("Contingency (%)", 0.0, 15.0, 5.0) / 100.0
-vat_rate = st.sidebar.slider("VAT (%)", 0.0, 15.0, 7.5) / 100.0
+# Sidebar Configuration
+st.sidebar.header("⚙️ Building Specifications")
+api_key = st.sidebar.text_input("Gemini API Key (Required for PDF Parsing)", type="password")
+wall_height = st.sidebar.number_input("Floor-to-Ceiling Height (m)", value=3.0, step=0.1)
+trench_depth = st.sidebar.number_input("Foundation Trench Depth (m)", value=1.0, step=0.1)
+trench_width = st.sidebar.number_input("Foundation Trench Width (m)", value=0.6, step=0.05)
 
-# CAD Processing Helper Function
-def parse_dxf_bytes(file_bytes, wall_layer, door_layer, window_layer, wall_height, door_h, win_h):
-    # Save uploaded bytes to a temporary DXF file for ezdxf
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".dxf") as tmp:
-        tmp.write(file_bytes)
-        tmp_path = tmp.name
-
-    doc = ezdxf.readfile(tmp_path)
-    msp = doc.modelspace()
-
-    # Get available layers for user selection if needed
-    all_layers = [layer.dxf.name for layer in doc.layers]
-
-    gross_wall_length = 0.0
-    openings_list = []
-
-    # 1. Calculate Wall Lines & Polylines
-    for entity in msp.query(f'*[layer=="{wall_layer}"]'):
-        if entity.dxftype() == 'LINE':
-            s, e = entity.dxf.start, entity.dxf.end
-            gross_wall_length += math.hypot(e.x - s.x, e.y - s.y)
-        elif entity.dxftype() == 'LWPOLYLINE':
-            pts = entity.get_points()
-            for i in range(len(pts) - 1):
-                p1, p2 = pts[i], pts[i+1]
-                gross_wall_length += math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-
-    # 2. Extract Opening Deductions (Doors)
-    door_deductions = 0.0
-    for block in msp.query(f'INSERT[layer=="{door_layer}"]'):
-        sx = abs(block.dxf.xscale)
-        width = 0.9 * sx  # Default 0.9m door width scaled
-        area = width * door_h
-        door_deductions += area
-        openings_list.append({"Type": "Door", "Layer": door_layer, "Width (m)": round(width, 2), "Height (m)": door_h, "Deduction (m²)": round(area, 2)})
-
-    # 3. Extract Opening Deductions (Windows)
-    win_deductions = 0.0
-    for block in msp.query(f'INSERT[layer=="{window_layer}"]'):
-        sx = abs(block.dxf.xscale)
-        width = 1.2 * sx  # Default 1.2m window width scaled
-        area = width * win_h
-        win_deductions += area
-        openings_list.append({"Type": "Window", "Layer": window_layer, "Width (m)": round(width, 2), "Height (m)": win_h, "Deduction (m²)": round(area, 2)})
-
-    gross_wall_area = gross_wall_length * wall_height
-    total_deductions = door_deductions + win_deductions
-    net_wall_area = max(0.0, gross_wall_area - total_deductions)
-
-    return {
-        "all_layers": all_layers,
-        "gross_length": round(gross_wall_length, 2),
-        "gross_area": round(gross_wall_area, 2),
-        "total_deductions": round(total_deductions, 2),
-        "net_area": round(net_wall_area, 2),
-        "openings": openings_list
-    }
-
-# App Tabs
-tab1, tab2 = st.tabs(["📁 DXF / CAD Automatic Take-Off", "📝 Text Specs to BOQ"])
-
-with tab1:
-    st.subheader("Automated CAD Drawing Extraction & Spacing Deductions")
+# ---------------------------------------------------------
+# PARAMETRIC FULL-BUILDING BOQ TAKE-OFF GENERATOR (BESMM4)
+# ---------------------------------------------------------
+def generate_unpriced_boq(gross_wall_length, footprint_area, total_opening_deductions, door_count, win_count):
+    net_wall_area = max(0.0, (gross_wall_length * wall_height) - total_opening_deductions)
     
-    if not HAS_EZDXF:
-        st.warning("⚠️ `ezdxf` library is not installed. Run `pip install ezdxf` to enable CAD ingestion.")
+    # Substructure Deductions
+    trench_vol = gross_wall_length * trench_width * trench_depth
+    footing_conc_vol = gross_wall_length * trench_width * 0.225
+    hardcore_vol = footprint_area * 0.15
+    slab_conc_vol = footprint_area * 0.15
     
-    uploaded_dxf = st.file_uploader("Upload Architectural Floor Plan (.dxf)", type=["dxf"])
+    # Superstructure Deductions
+    est_columns_count = math.ceil(gross_wall_length / 3.5)
+    column_conc_vol = est_columns_count * (0.225 * 0.225) * wall_height
+    rebar_weight_kg = (footing_conc_vol + slab_conc_vol + column_conc_vol) * 85.0
+    roof_area = footprint_area * 1.25
+    plastering_area = net_wall_area * 2.0
 
-    if uploaded_dxf:
-        file_bytes = uploaded_dxf.read()
+    boq_items = [
+        # BILL 1: SUBSTRUCTURE
+        {"Bill": "1.0", "Element": "Substructure", "Item No.": "1.01", "Description": "Site clearance and removing topsoil 150mm deep", "Qty": round(footprint_area * 1.2, 2), "Unit": "m²"},
+        {"Bill": "1.0", "Element": "Substructure", "Item No.": "1.02", "Description": f"Excavation to foundation trenches not exceeding {trench_depth}m deep", "Qty": round(trench_vol, 2), "Unit": "m³"},
+        {"Bill": "1.0", "Element": "Substructure", "Item No.": "1.03", "Description": "Plain concrete (1:3:6) in strip foundation footings", "Qty": round(footing_conc_vol, 2), "Unit": "m³"},
+        {"Bill": "1.0", "Element": "Substructure", "Item No.": "1.04", "Description": "150mm thick well-compacted hardcore bed under floor slab", "Qty": round(hardcore_vol, 2), "Unit": "m³"},
+        {"Bill": "1.0", "Element": "Substructure", "Item No.": "1.05", "Description": "Reinforced concrete (1:2:4) in 150mm ground bed slab", "Qty": round(slab_conc_vol, 2), "Unit": "m³"},
+
+        # BILL 2: SUPERSTRUCTURE FRAME & MASONRY
+        {"Bill": "2.0", "Element": "Frame & Masonry", "Item No.": "2.01", "Description": "Reinforced concrete Grade 25/20 in isolated columns", "Qty": round(column_conc_vol, 2), "Unit": "m³"},
+        {"Bill": "2.0", "Element": "Frame & Masonry", "Item No.": "2.02", "Description": "High yield deformed bar reinforcement (Y12-Y16) cut, bent and laid", "Qty": round(rebar_weight_kg, 2), "Unit": "kg"},
+        {"Bill": "2.0", "Element": "Frame & Masonry", "Item No.": "2.03", "Description": "225mm sandcrete hollow blockwork bedded in cement mortar (Net Area)", "Qty": round(net_wall_area, 2), "Unit": "m²"},
+
+        # BILL 3: ROOFING WORKS
+        {"Bill": "3.0", "Element": "Roofing Works", "Item No.": "3.01", "Description": "Sawn hardwood timber roof truss structure including purlins and rafters", "Qty": round(roof_area, 2), "Unit": "m²"},
+        {"Bill": "3.0", "Element": "Roofing Works", "Item No.": "3.02", "Description": "0.55mm Longspan Aluminium roofing sheets fixed to timber structure", "Qty": round(roof_area, 2), "Unit": "m²"},
+
+        # BILL 4: ARCHITECTURAL FINISHES
+        {"Bill": "4.0", "Element": "Finishes", "Item No.": "4.01", "Description": "15mm Cement plastering (1:4) to block walls internally and externally", "Qty": round(plastering_area, 2), "Unit": "m²"},
+        {"Bill": "4.0", "Element": "Finishes", "Item No.": "4.02", "Description": "600x600mm Vitrified floor tiles bedded in cement mortar", "Qty": round(footprint_area, 2), "Unit": "m²"},
+        {"Bill": "4.0", "Element": "Finishes", "Item No.": "4.03", "Description": "POP ceiling board finishes including cornices", "Qty": round(footprint_area, 2), "Unit": "m²"},
+
+        # BILL 5: DOORS & WINDOWS
+        {"Bill": "5.0", "Element": "Doors & Windows", "Item No.": "5.01", "Description": "Standard flush wooden/security doors fully hung with ironmongery", "Qty": max(1, door_count), "Unit": "nr"},
+        {"Bill": "5.0", "Element": "Doors & Windows", "Item No.": "5.02", "Description": "Glazed aluminium sliding windows including burglar proofing", "Qty": max(1, win_count), "Unit": "nr"}
+    ]
+    return pd.DataFrame(boq_items)
+
+# ---------------------------------------------------------
+# FILE UPLOADER HANDLER (DXF & PDF)
+# ---------------------------------------------------------
+uploaded_file = st.file_uploader("Upload Architectural Floor Plan (.dxf or .pdf)", type=["dxf", "pdf"])
+
+if uploaded_file:
+    file_type = uploaded_file.name.split(".")[-1].lower()
+
+    if file_type == "dxf":
+        st.subheader("📐 DXF CAD Extraction")
+        col1, col2, col3 = st.columns(3)
+        with col1: wall_layer = st.text_input("Wall Layer Name", value="WALLS")
+        with col2: door_layer = st.text_input("Door Layer Name", value="DOORS")
+        with col3: win_layer = st.text_input("Window Layer Name", value="WINDOWS")
+
+        if st.button("🚀 Process DXF & Generate Full BOQ", type="primary"):
+            with st.spinner("Extracting vector geometry..."):
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".dxf") as tmp:
+                    tmp.write(uploaded_file.read())
+                    tmp_path = tmp.name
+
+                doc = ezdxf.readfile(tmp_path)
+                msp = doc.modelspace()
+
+                gross_wall_len = 0.0
+                x_coords, y_coords = [], []
+
+                for entity in msp.query(f'*[layer=="{wall_layer}"]'):
+                    if entity.dxftype() == 'LINE':
+                        s, e = entity.dxf.start, entity.dxf.end
+                        gross_wall_len += math.hypot(e.x - s.x, e.y - s.y)
+                        x_coords.extend([s.x, e.x])
+                        y_coords.extend([s.y, e.y])
+                    elif entity.dxftype() == 'LWPOLYLINE':
+                        pts = entity.get_points()
+                        for i in range(len(pts) - 1):
+                            p1, p2 = pts[i], pts[i+1]
+                            gross_wall_len += math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+
+                footprint_area = (max(x_coords) - min(x_coords)) * (max(y_coords) - min(y_coords)) * 0.75 if x_coords else (gross_wall_len / 4)**2
+                door_count = len(list(msp.query(f'INSERT[layer=="{door_layer}"]')))
+                win_count = len(list(msp.query(f'INSERT[layer=="{win_layer}"]')))
+                deductions = (door_count * 0.9 * 2.1) + (win_count * 1.2 * 1.5)
+
+                df_boq = generate_unpriced_boq(gross_wall_len, footprint_area, deductions, door_count, win_count)
+                
+                st.success("Full BOQ Quantities Derived!")
+                st.dataframe(df_boq[["Bill", "Element", "Item No.", "Description", "Qty", "Unit"]], use_container_width=True)
+
+    elif file_type == "pdf":
+        st.subheader("📄 PDF Spatial Take-Off (AI Engine)")
         
-        col_c1, col_c2, col_c3 = st.columns(3)
-        with col_c1:
-            wall_layer = st.text_input("Wall Layer Name", value="WALLS")
-            wall_h = st.number_input("Wall Height (m)", value=3.0, step=0.1)
-        with col_c2:
-            door_layer = st.text_input("Door Layer Name", value="DOORS")
-            door_h = st.number_input("Standard Door Height (m)", value=2.1, step=0.1)
-        with col_c3:
-            win_layer = st.text_input("Window Layer Name", value="WINDOWS")
-            win_h = st.number_input("Standard Window Height (m)", value=1.5, step=0.1)
+        if not api_key:
+            st.warning("⚠️ Please enter your Gemini API Key in the sidebar to process PDF floor plans.")
+        else:
+            if st.button("🚀 Analyze PDF Plan & Generate BOQ", type="primary"):
+                with st.spinner("Analyzing PDF dimensions and spatial geometry..."):
+                    genai.configure(api_key=api_key)
+                    model = genai.GenerativeModel("gemini-1.5-flash")
 
-        if st.button("📐 Extract CAD Quantities & Compute Deductions", type="primary"):
-            with st.spinner("Processing CAD vector geometry and measuring wall centerlines..."):
-                try:
-                    cad_res = parse_dxf_bytes(file_bytes, wall_layer, door_layer, win_layer, wall_h, door_h, win_h)
+                    # Prompt Gemini Vision to extract basic dimensional quantities from PDF plan
+                    prompt = """
+                    You are a Quantity Surveyor. Analyze this floor plan PDF image and return JSON format with:
+                    1. "total_wall_perimeter_m": estimated sum of wall lengths in meters.
+                    2. "building_footprint_m2": total floor area in square meters.
+                    3. "door_count": total number of doors.
+                    4. "window_count": total number of windows.
+                    Respond ONLY with valid JSON. Example: {"total_wall_perimeter_m": 85.0, "building_footprint_m2": 120.0, "door_count": 8, "window_count": 10}
+                    """
                     
-                    st.success("Drawing Processed Successfully!")
+                    # Convert PDF page 1 to image or pass raw file bytes to Gemini
+                    pdf_bytes = uploaded_file.read()
+                    response = model.generate_content([
+                        {"mime_type": "application/pdf", "data": pdf_bytes},
+                        prompt
+                    ])
                     
-                    # Key CAD KPI Metrics
-                    m1, m2, m3, m4 = st.columns(4)
-                    m1.metric("Gross Wall Length", f"{cad_res['gross_length']} m")
-                    m2.metric("Gross Wall Area", f"{cad_res['gross_area']} m²")
-                    m3.metric("Opening Deductions", f"-{cad_res['total_deductions']} m²")
-                    m4.metric("Net Blockwork Area", f"{cad_res['net_area']} m²", delta=f"{cad_res['net_area'] - cad_res['gross_area']} m²")
+                    try:
+                        import json
+                        clean_json = response.text.replace("```json", "").replace("```", "").strip()
+                        data = json.loads(clean_json)
+                        
+                        wall_len = float(data.get("total_wall_perimeter_m", 80.0))
+                        fp_area = float(data.get("building_footprint_m2", 110.0))
+                        doors = int(data.get("door_count", 6))
+                        windows = int(data.get("window_count", 8))
+                        deductions = (doors * 0.9 * 2.1) + (windows * 1.2 * 1.5)
 
-                    # Openings Detail Table
-                    if cad_res['openings']:
-                        st.write("**Detected Openings (Doors/Windows):**")
-                        st.dataframe(pd.DataFrame(cad_res['openings']), use_container_width=True)
-
-                    # Auto-Generated BOQ Items from Drawing
-                    st.write("### Auto-Generated BESMM4 BOQ Schedule")
-                    boq_cad_items = [
-                        {"Item No.": "3.01", "Description": f"225mm Sandcrete blockwork in superstructure (Net Area after deductions)", "Qty": cad_res['net_area'], "Unit": "m²", "Rate": 7800.0, "Amount": cad_res['net_area'] * 7800.0},
-                        {"Item No.": "5.01", "Description": f"Internal cement plastering (1:4) to block walls both sides", "Qty": cad_res['net_area'] * 2, "Unit": "m²", "Rate": 2200.0, "Amount": (cad_res['net_area'] * 2) * 2200.0}
-                    ]
-                    
-                    df_cad_boq = pd.DataFrame(boq_cad_items)
-                    st.dataframe(df_cad_boq.style.format({"Qty": "{:,.2f}", "Rate": "₦{:,.2f}", "Amount": "₦{:,.2f}"}), use_container_width=True)
-
-                except Exception as e:
-                    st.error(f"Error parsing DXF file: {str(e)}. Please verify layer names in your CAD drawing.")
-
-with tab2:
-    st.info("Spec-to-BOQ AI extraction tab active.")
+                        df_boq = generate_unpriced_boq(wall_len, fp_area, deductions, doors, windows)
+                        
+                        st.success("PDF Dimensional Quantities Derived!")
+                        st.dataframe(df_boq[["Bill", "Element", "Item No.", "Description", "Qty", "Unit"]], use_container_width=True)
+                    except Exception as e:
+                        st.error(f"Could not read dimensions from PDF. Error: {str(e)}")
